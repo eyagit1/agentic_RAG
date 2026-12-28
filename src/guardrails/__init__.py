@@ -1,0 +1,1 @@
+"""Security and safety guardrails for input, SQL, and retrieved content."""
