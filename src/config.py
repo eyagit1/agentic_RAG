@@ -37,6 +37,7 @@ class Settings:
     llm_model: str = os.getenv("LLM_MODEL", "openai/gpt-oss-20b")
     llm_temperature: float = 0.0
     llm_max_tokens: int = 1024
+    llm_reasoning_effort: str = "low"
 
     # Agentic workflow & Guardrail limits
     max_iterations: int = 2
@@ -60,15 +61,25 @@ def get_llm(
     model: str | None = None,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
 ) -> ChatGroq:
     """Returns a configured ChatGroq client using environment credentials."""
     if not settings.groq_api_key:
         raise ValueError(
             "GROQ_API_KEY is missing. Copy .env.example to .env and add your key."
         )
-    return ChatGroq(
-        model=model or settings.llm_model,
-        temperature=settings.llm_temperature if temperature is None else temperature,
-        max_tokens=settings.llm_max_tokens if max_tokens is None else max_tokens,
-        api_key=settings.groq_api_key,
-    )
+
+    chosen_model = model or settings.llm_model
+    kwargs: dict = {
+        "model": chosen_model,
+        "temperature": settings.llm_temperature if temperature is None else temperature,
+        "max_tokens": settings.llm_max_tokens if max_tokens is None else max_tokens,
+        "max_retries": 2,
+        "api_key": settings.groq_api_key,
+    }
+
+    # Only pass reasoning_effort to models that support it (e.g., openai/gpt-oss-20b)
+    if "gpt-oss" in chosen_model.lower():
+        kwargs["reasoning_effort"] = reasoning_effort or settings.llm_reasoning_effort
+
+    return ChatGroq(**kwargs)

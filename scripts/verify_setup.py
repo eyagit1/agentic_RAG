@@ -36,22 +36,23 @@ def main() -> None:
     print("\n=== 2. Core Library Imports ===")
     import chromadb
     import ddgs
-    import fitz
     import langchain
     import langgraph
+    import pymupdf
     import sqlparse
     import streamlit
 
     print("All core libraries imported successfully!")
 
     print("\n=== 3. ChatGroq Basic Call & Token Usage ===")
-    llm = get_llm(max_tokens=128)
-    msg = llm.invoke("Reply with exactly two words: Setup OK")
+    basic_llm = get_llm(max_tokens=256)
+    msg = basic_llm.invoke("Reply with exactly two words: Setup OK")
     print(f"Response       : {msg.content.strip()}")
     print(f"Usage metadata : {msg.usage_metadata}")
 
     print("\n=== 4. Structured Output Test (for Orchestrator Routing) ===")
-    structured_llm = llm.with_structured_output(
+    routing_llm = get_llm(max_tokens=1024)
+    structured_llm = routing_llm.with_structured_output(
         RouteSmokeTest,
         method="json_schema",
         include_raw=True,
