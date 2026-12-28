@@ -1,4 +1,4 @@
-"""Full LangGraph multi-agent workflow: Orchestrator -> Parallel Agents -> Synthesizer."""
+"""Full LangGraph workflow: Orchestrator -> Parallel Agents -> Synthesizer <-> Evaluator."""
 
 import time
 from typing import Any
@@ -8,6 +8,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 
 from src.agents.doc_agent import doc_agent_node
+from src.agents.evaluator import evaluator_node
 from src.agents.orchestrator import orchestrator_node
 from src.agents.sql_agent import sql_agent_node
 from src.agents.synthesizer import synthesizer_node
@@ -23,12 +24,7 @@ _SOURCE_TO_NODE = {
 
 
 def route_to_agents(state: AgentState) -> list[Send] | str:
-    """
-    Conditional routing function using LangGraph `Send` for true parallel fan-out.
-    - Returns a list of `Send(node_name, state)` so selected agents execute concurrently
-      in one superstep, and LangGraph waits for all of them before running `synthesizer`.
-    - Returns `"synthesizer"` directly when no specialized agents are needed (direct route).
-    """
+    """Initial fan-out from Orchestrator using LangGraph `Send` for true parallel execution."""
     selected = state.get("selected_sources") or []
     sends = [
         Send(_SOURCE_TO_NODE[src], state)
@@ -38,8 +34,61 @@ def route_to_agents(state: AgentState) -> list[Send] | str:
     return sends if sends else "synthesizer"
 
 
+def prepare_retry_node(state: AgentState) -> dict[str, Any]:
+    """Updates sub-queries strictly for the targeted retry sources before parallel re-dispatch."""
+    retry_sources = state.get("retry_sources") or []
+    retry_qs = state.get("retry_sub_queries") or {}
+    merged_subs = dict(state.get("sub_queries") or {})
+    feedback = (state.get("evaluation_feedback") or "").strip()
+
+    for src in retry_sources:
+        if retry_qs.get(src):
+            merged_subs[src] = retry_qs[src]
+        elif src == "sql" and feedback:
+            base_q = merged_subs.get("sql") or state.get("effective_query") or state.get("question") or ""
+            merged_subs["sql"] = f"{base_q} (Note: {feedback})"
+
+    return {
+        "sub_queries": merged_subs,
+        "agent_calls": ["prepare_retry"],
+        "trace": [
+            {
+                "node": "prepare_retry",
+                "status": "ok",
+                "latency_ms": 0.0,
+                "llm_calls": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "detail": f"retry_sources={retry_sources} iter={state.get('iteration', 0)}",
+            }
+        ],
+    }
+
+
+def route_retry_agents(state: AgentState) -> list[Send] | str:
+    """Re-dispatches ONLY the targeted sources flagged by the Evaluator."""
+    retry_sources = state.get("retry_sources") or []
+    sends = [
+        Send(_SOURCE_TO_NODE[src], state)
+        for src in retry_sources
+        if src in _SOURCE_TO_NODE
+    ]
+    return sends if sends else "synthesizer"
+
+
+def route_after_evaluator(state: AgentState) -> str:
+    """Routes bounded self-correction loop: pass/abstain -> END, resynthesize -> synthesizer, retry -> prepare_retry."""
+    verdict = state.get("evaluation_verdict")
+    if verdict == "retry_agents" and (state.get("retry_sources") or []):
+        return "prepare_retry"
+    if verdict == "resynthesize":
+        return "synthesizer"
+    return END
+
+
 def build_graph(checkpointer: Any = None):
-    """Builds and compiles the multi-agent LangGraph StateGraph."""
+    """Builds and compiles the multi-agent LangGraph workflow with bounded self-correction."""
     builder = StateGraph(AgentState)
 
     builder.add_node("orchestrator", orchestrator_node)
@@ -47,6 +96,8 @@ def build_graph(checkpointer: Any = None):
     builder.add_node("sql_agent", sql_agent_node)
     builder.add_node("web_agent", web_agent_node)
     builder.add_node("synthesizer", synthesizer_node)
+    builder.add_node("evaluator", evaluator_node)
+    builder.add_node("prepare_retry", prepare_retry_node)
 
     builder.add_edge(START, "orchestrator")
     builder.add_conditional_edges(
@@ -57,12 +108,21 @@ def build_graph(checkpointer: Any = None):
     builder.add_edge("doc_agent", "synthesizer")
     builder.add_edge("sql_agent", "synthesizer")
     builder.add_edge("web_agent", "synthesizer")
-    builder.add_edge("synthesizer", END)
+    builder.add_edge("synthesizer", "evaluator")
+    builder.add_conditional_edges(
+        "evaluator",
+        route_after_evaluator,
+        ["prepare_retry", "synthesizer", END],
+    )
+    builder.add_conditional_edges(
+        "prepare_retry",
+        route_retry_agents,
+        ["doc_agent", "sql_agent", "web_agent", "synthesizer"],
+    )
 
     return builder.compile(checkpointer=checkpointer)
 
 
-# Cached default compiled graph (stateless; Phase 9 adds optional checkpointer support)
 _default_graph = None
 
 

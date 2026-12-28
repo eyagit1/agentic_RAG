@@ -15,16 +15,16 @@ from src.rag_classic.generator import REFUSAL
 from src.state import AgentState
 
 SYNTHESIZER_SYSTEM_PROMPT = """You are the Lead Synthesis Editor for Atelier Eco (Sustainable & Slow Fashion).
-Combine the verified findings from the specialized agents into ONE clear, accurate, well-structured answer.
+Combine ONLY the verified findings from the specialized agents into ONE clear, accurate answer.
 
 Strict grounding rules:
-1. Rely ONLY on the agent outputs provided below. Never invent numbers, dates, laws, filenames, page numbers, or URLs.
+1. Rely EXCLUSIVELY on the agent outputs labeled `[status=ok]` below. Never use your own training memory to fill in missing facts, laws, numbers, dates, filenames, page numbers, or URLs.
 2. Preserve inline PDF citations verbatim: (Source: <filename>, Page <page>).
-3. Whenever SQL results are included, present key numbers accurately (include a compact Markdown table when comparing items) and explicitly note they come from the local synthetic/illustrative benchmark database (`fashion_sustainability.db`).
+3. Whenever SQL results are included, present key numbers accurately (use a compact Markdown table when comparing items) and explicitly state they come from the local synthetic/illustrative benchmark database (`fashion_sustainability.db`).
 4. Whenever Web results are included, preserve inline links `[domain](url)` and distinguish official institutional sources (`official_institution`) from general web commentary (`general_web`).
 5. Explicitly reconcile comparisons across sources (e.g., EU PDF benchmark vs. database figures vs. latest web updates), highlighting any discrepancies or limits.
-6. If any agent returned `insufficient`, `blocked`, or `error`, state that transparently—never fabricate a substitute answer for that source.
-7. Keep the response concise, well-organized, and directly responsive to the user's question."""
+6. CRITICAL: If any agent has `[status=error]`, `[status=insufficient]`, or `[status=blocked]`, report in ONE sentence that this source was unavailable/insufficient/blocked and STOP covering that source's topic. Do NOT provide background summaries or definitions from outside knowledge for a failed source.
+7. If Evaluator feedback is provided, fix every listed defect directly."""
 
 
 def collect_unified_citations(state: AgentState) -> list[dict[str, Any]]:
@@ -80,7 +80,15 @@ def collect_unified_citations(state: AgentState) -> list[dict[str, Any]]:
 def _format_agent_section(label: str, result: dict[str, Any]) -> str:
     """Formats one specialized agent's result block for multi-source synthesis."""
     status = result.get("status", "unknown")
-    parts = [f"### {label} [status={status}]"]
+    if status != "ok":
+        reason = result.get("answer") or result.get("error") or "No usable output."
+        return (
+            f"### {label} [status={status} — UNAVAILABLE]\n\n"
+            f"Do NOT write facts or summaries from memory for this source. "
+            f"Only state briefly that it returned `{status}`: {reason}"
+        )
+
+    parts = [f"### {label} [status=ok]"]
 
     if label == "SQL AGENT" and result.get("sql"):
         parts.append(f"Executed SQL: `{result['sql']}`")
@@ -113,7 +121,7 @@ def synthesizer_node(state: AgentState) -> dict[str, Any]:
     - Direct route (0 agents): passes through Orchestrator's direct reply (0 extra LLM tokens).
     - Single ok agent (no errors/feedback): passes through verbatim to save latency & protect citations.
     - Zero ok agents: returns transparent abstention/refusal/error message.
-    - Multi-source or mixed status: calls Synthesizer LLM to reconcile and cite all active sources.
+    - Multi-source, mixed status, or Evaluator resynthesize pass: calls Synthesizer LLM strictly grounded.
     """
     start = time.perf_counter()
     selected = state.get("selected_sources") or []
@@ -137,7 +145,6 @@ def synthesizer_node(state: AgentState) -> dict[str, Any]:
             ],
         }
 
-    # Gather results for all selected sources
     source_map = [
         ("doc", "DOCUMENT AGENT", state.get("doc_result")),
         ("sql", "SQL AGENT", state.get("sql_result")),
@@ -203,10 +210,10 @@ def synthesizer_node(state: AgentState) -> dict[str, Any]:
             ],
         }
 
-    # Case 4: Multi-source synthesis or mixed statuses -> combine with Synthesizer LLM
+    # Case 4: Multi-source synthesis, mixed statuses, or Evaluator resynthesize pass
     sections = [_format_agent_section(label, res) for _, label, res in active]
     feedback_block = (
-        f"\n\nEvaluator feedback to address:\n{eval_feedback}\n"
+        f"\n\nEvaluator feedback to fix:\n{eval_feedback}\n"
         if eval_feedback
         else ""
     )
@@ -214,7 +221,7 @@ def synthesizer_node(state: AgentState) -> dict[str, Any]:
         f"User question: {question}\n\n"
         f"Specialized agent findings:\n\n" + "\n\n---\n\n".join(sections)
         + feedback_block
-        + "\n\nWrite the final unified, grounded answer."
+        + "\n\nWrite the final unified, strictly grounded answer."
     )
 
     llm = get_llm(max_tokens=1536)
@@ -230,8 +237,10 @@ def synthesizer_node(state: AgentState) -> dict[str, Any]:
         errors: list[str] = []
         detail = f"mode=multi_llm, ok={[k for k, _, _ in ok_results]}, non_ok={[k for k, _, _ in non_ok]}"
     except Exception as exc:
-        # Graceful fallback: concatenate verified sections directly so users still get all facts
-        fallback_parts = [f"**{label}**\n\n{res.get('answer', '')}" for _, label, res in active]
+        fallback_parts = [
+            f"**{label}** ({res.get('status')})\n\n{res.get('answer', '')}"
+            for _, label, res in active
+        ]
         answer = "\n\n---\n\n".join(fallback_parts)
         usage = empty_usage()
         status = "fallback"

@@ -9,6 +9,7 @@ from langgraph.graph.message import add_messages
 
 SourceName = Literal["doc", "sql", "web"]
 AgentStatus = Literal["ok", "insufficient", "blocked", "error", "skipped"]
+EvalVerdict = Literal["pass", "retry_agents", "resynthesize", "abstain"]
 
 
 class TraceEvent(TypedDict, total=False):
@@ -48,11 +49,14 @@ class AgentState(TypedDict, total=False):
     sql_result: dict[str, Any] | None
     web_result: dict[str, Any] | None
 
-    # Control flow, self-correction & final synthesis (Phases 6-7)
+    # Control flow, evaluator & bounded self-correction (Phases 6-7)
     iteration: int
     max_iterations: int
-    evaluation_verdict: str | None
+    retry_sources: list[SourceName]
+    retry_sub_queries: dict[str, str]
+    evaluation_verdict: EvalVerdict | None
     evaluation_feedback: str | None
+    eval_history: Annotated[list[dict[str, Any]], operator.add]
     final_answer: str
     citations: list[dict[str, Any]]
 
@@ -89,8 +93,11 @@ def create_initial_state(
         "web_result": None,
         "iteration": 0,
         "max_iterations": max_iterations,
+        "retry_sources": [],
+        "retry_sub_queries": {},
         "evaluation_verdict": None,
         "evaluation_feedback": None,
+        "eval_history": [],
         "final_answer": "",
         "citations": [],
         "agent_calls": [],

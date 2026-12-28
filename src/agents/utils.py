@@ -1,11 +1,16 @@
-"""Shared LLM invocation, token-accounting, and trace helpers for all agents."""
+"""Shared LLM invocation, HTTP 429 retry/backoff, token-accounting & trace helpers."""
 
-from typing import Any, TypeVar
+import re
+import time
+from typing import Any, Callable, TypeVar
 
 from langchain_core.messages import BaseMessage
 from pydantic import BaseModel
 
 T = TypeVar("T", bound=BaseModel)
+
+MAX_RATE_LIMIT_RETRIES = 2
+MAX_RETRY_WAIT_SECONDS = 25.0
 
 
 def empty_usage() -> dict[str, int]:
@@ -47,9 +52,54 @@ def sum_usage(*usages: dict[str, int]) -> dict[str, int]:
     return total
 
 
+def is_rate_limit_error(exc: Exception) -> bool:
+    """Detects Groq / HTTP 429 rate-limit exceptions cleanly without importing provider internals."""
+    text = str(exc).lower()
+    return (
+        "429" in text
+        or "rate_limit_exceeded" in text
+        or "rate limit reached" in text
+        or type(exc).__name__ == "RateLimitError"
+    )
+
+
+def parse_retry_after_seconds(err_text: str, attempt: int) -> float:
+    """Parses Groq's 'try again in Xs/ms/m' guidance, falling back to capped exponential backoff."""
+    m = re.search(
+        r"try again in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s|m)",
+        err_text,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        val = float(m.group(1))
+        unit = m.group(2).lower()
+        if unit == "ms":
+            return min(val / 1000.0 + 0.3, MAX_RETRY_WAIT_SECONDS)
+        if unit == "m":
+            return min(val * 60.0 + 0.5, 65.0)
+        return min(val + 0.5, MAX_RETRY_WAIT_SECONDS)
+    return min(2.5 * (2**attempt), 20.0)
+
+
+def _call_with_rate_limit_retry(
+    fn: Callable[[], T],
+    max_retries: int = MAX_RATE_LIMIT_RETRIES,
+) -> T:
+    """Retries transient Groq HTTP 429 errors politely using Retry-After hints."""
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if attempt >= max_retries or not is_rate_limit_error(exc):
+                raise
+            wait_s = parse_retry_after_seconds(str(exc), attempt)
+            time.sleep(wait_s)
+    raise RuntimeError("Unreachable retry loop exit.")
+
+
 def invoke_text(llm: Any, messages: list[BaseMessage]) -> tuple[str, dict[str, int]]:
-    """Invokes a chat LLM and returns (stripped_text, usage_dict)."""
-    msg = llm.invoke(messages)
+    """Invokes a chat LLM with HTTP 429 backoff and returns (stripped_text, usage_dict)."""
+    msg = _call_with_rate_limit_retry(lambda: llm.invoke(messages))
     content = msg.content if isinstance(msg.content, str) else str(msg.content)
     return content.strip(), extract_usage(msg)
 
@@ -61,8 +111,8 @@ def invoke_structured(
     method: str = "json_schema",
 ) -> tuple[T | None, dict[str, int], str | None]:
     """
-    Invokes Groq structured output with `include_raw=True` so token usage is captured
-    even when parsing fails. Returns (parsed_model_or_none, usage_dict, error_or_none).
+    Invokes Groq structured output with HTTP 429 backoff and `include_raw=True` so token usage
+    is captured even when parsing fails. Returns (parsed_model_or_none, usage_dict, error_or_none).
     """
     structured = llm.with_structured_output(
         schema,
@@ -70,7 +120,7 @@ def invoke_structured(
         include_raw=True,
     )
     try:
-        result = structured.invoke(messages)
+        result = _call_with_rate_limit_retry(lambda: structured.invoke(messages))
         raw_msg = result.get("raw")
         parsed = result.get("parsed")
         parsing_error = result.get("parsing_error")
