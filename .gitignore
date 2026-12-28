@@ -1,0 +1,18 @@
+# Secrets
+.env
+
+# Virtual environments & caches
+venv/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local vector database (rebuilt automatically from data/)
+chroma_db/
+
+# Logs & OS files
+logs/
+*.log
+.DS_Store
+Thumbs.db

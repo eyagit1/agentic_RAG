@@ -1,0 +1,29 @@
+# Core Classical RAG (preserved for System A & Document Tool)
+pymupdf>=1.24.0
+langchain-text-splitters>=1.0.0
+sentence-transformers>=3.0.0
+chromadb>=0.5.0
+rank-bm25>=0.2.2
+groq>=0.30.0
+
+# Agentic AI & Orchestration (LangChain 1.x + LangGraph 1.x)
+langchain>=1.2.0
+langchain-core>=1.0.0
+langgraph>=1.0.0
+langchain-groq>=1.1.0
+pydantic>=2.9.0
+
+# SQL Guardrails & Web Search
+sqlparse>=0.5.0
+tavily-python>=0.7.0
+ddgs>=8.0.0
+
+# UI, Environment & Observability
+streamlit>=1.40.0
+python-dotenv>=1.0.1
+
+# Testing & Comparative Evaluation
+pytest>=8.3.0
+pandas>=2.2.0
+matplotlib>=3.9.0
+plotly>=5.24.0

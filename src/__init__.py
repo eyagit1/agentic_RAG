@@ -1,0 +1,1 @@
+"""Atelier Éco — Multi-Source Agentic RAG Assistant package."""
