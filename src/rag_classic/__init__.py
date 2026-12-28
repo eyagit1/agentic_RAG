@@ -1,0 +1,1 @@
+"""Preserved Classical RAG pipeline (System A baseline for benchmarking)."""
