@@ -74,7 +74,7 @@ def get_llm(
         "model": chosen_model,
         "temperature": settings.llm_temperature if temperature is None else temperature,
         "max_tokens": settings.llm_max_tokens if max_tokens is None else max_tokens,
-        "max_retries": 2,
+        "max_retries": 0,  # retries are handled (and logged) in src/agents/utils.py
         "api_key": settings.groq_api_key,
     }
 

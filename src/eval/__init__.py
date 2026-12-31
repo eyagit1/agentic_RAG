@@ -1,0 +1,1 @@
+"""Evaluation benchmark package comparing Classic RAG vs. Agentic RAG."""

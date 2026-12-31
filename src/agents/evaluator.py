@@ -10,9 +10,10 @@ from pydantic import BaseModel, Field
 from src.agents.utils import (
     empty_usage,
     invoke_structured,
+    is_daily_quota_error,
     make_trace_event,
 )
-from src.config import get_llm
+from src.config import get_llm, settings
 from src.state import AgentState, EvalVerdict, SourceName
 
 EVALUATOR_SYSTEM_PROMPT = """You are the Quality Assurance Evaluator for Atelier Eco (Sustainable & Slow Fashion RAG).
@@ -49,7 +50,7 @@ class EvaluationDecision(BaseModel):
     )
     retry_sources: list[SourceName] = Field(
         default_factory=list,
-        description="Subset of ['doc', 'sql', 'web'] to re-run when verdict='retry_agents'; else [].",
+        description="Subset of ['doc', 'sql', 'web', 'claim'] to re-run when verdict='retry_agents'; else [].",
     )
     retry_doc_query: str = Field(
         default="",
@@ -100,12 +101,18 @@ def run_deterministic_checks(state: AgentState) -> dict[str, Any]:
     doc_res = state.get("doc_result")
     sql_res = state.get("sql_result")
     web_res = state.get("web_result")
+    claim_res = state.get("claim_result")
 
-    # 1. PDF citation integrity check
-    if "doc" in selected and doc_res and doc_res.get("status") == "ok":
+    # 1. PDF citation integrity check (the document agent and the claim auditor both cite PDFs)
+    pdf_results = [
+        res for key, res in (("doc", doc_res), ("claim", claim_res))
+        if key in selected and res and res.get("status") == "ok"
+    ]
+    if pdf_results:
         allowed_pdf = {
             (str(c.get("source", "")).strip(), int(c.get("page", 0)))
-            for c in (doc_res.get("citations") or [])
+            for res in pdf_results
+            for c in (res.get("citations") or [])
         }
         cited_pdf = _extract_pdf_citations(answer)
         if not cited_pdf:
@@ -169,10 +176,10 @@ def run_deterministic_checks(state: AgentState) -> dict[str, Any]:
                 suggested_verdict = "retry_agents"
 
     # 4. Transient agent failures eligible for targeted retry
-    for key, res in (("doc", doc_res), ("sql", sql_res), ("web", web_res)):
+    for key, res in (("doc", doc_res), ("sql", sql_res), ("web", web_res), ("claim", claim_res)):
         if key in selected and res and res.get("status") == "error":
             err_l = str(res.get("error") or "").lower()
-            if any(h in err_l for h in ("429", "rate limit", "timeout", "timed out", "0 usable")):
+            if not is_daily_quota_error(RuntimeError(err_l)) and any(h in err_l for h in ("429", "rate limit", "timeout", "timed out", "0 usable")):
                 issues.append(f"Transient error in {key}_agent: {res.get('error')}")
                 if key not in retry_sources:
                     retry_sources.append(key)  # type: ignore[arg-type]
@@ -196,6 +203,7 @@ def _summarize_for_judge(state: AgentState) -> str:
         ("doc", "DOCUMENT AGENT", state.get("doc_result")),
         ("sql", "SQL AGENT", state.get("sql_result")),
         ("web", "WEB AGENT", state.get("web_result")),
+        ("claim", "GREENWASHING AUDITOR", state.get("claim_result")),
     ):
         if key not in selected:
             continue
@@ -203,7 +211,7 @@ def _summarize_for_judge(state: AgentState) -> str:
             parts.append(f"\n[{label}] status=missing")
             continue
         status = res.get("status", "unknown")
-        snippet = (res.get("answer") or "")[:900]
+        snippet = (res.get("answer") or "")[:2000]
         extra = ""
         if key == "doc":
             extra = f" | best_cos={res.get('best_similarity', 0.0):.3f} | citations={[c.get('label') for c in (res.get('citations') or [])]}"
@@ -213,7 +221,7 @@ def _summarize_for_judge(state: AgentState) -> str:
             extra = f" | provider={res.get('provider_used')} | urls={[s.get('url') for s in (res.get('sources') or [])[:5]]}"
         parts.append(f"\n[{label}] status={status}{extra}\nOutput:\n{snippet}")
 
-    parts.append(f"\n[DRAFT FINAL ANSWER]\n{(state.get('final_answer') or '')[:1500]}")
+    parts.append(f"\n[DRAFT FINAL ANSWER]\n{(state.get('final_answer') or '')[:3000]}")
     return "\n".join(parts)
 
 
@@ -228,7 +236,8 @@ def evaluator_node(state: AgentState) -> dict[str, Any]:
     start = time.perf_counter()
     selected = state.get("selected_sources") or []
     iteration = int(state.get("iteration") or 0)
-    max_iterations = int(state.get("max_iterations") or 2)
+    limit = state.get("max_iterations")
+    max_iterations = 2 if limit is None else int(limit)
 
     # Fast-path 1: direct greeting/out-of-scope or no active sources
     if not selected:
@@ -249,6 +258,7 @@ def evaluator_node(state: AgentState) -> dict[str, Any]:
             ("doc", state.get("doc_result")),
             ("sql", state.get("sql_result")),
             ("web", state.get("web_result")),
+            ("claim", state.get("claim_result")),
         )
         if key in selected and res is not None
     ]
@@ -270,7 +280,8 @@ def evaluator_node(state: AgentState) -> dict[str, Any]:
     det = run_deterministic_checks(state)
 
     # Hard loop bound: stop retrying/resynthesizing once max_iterations is reached
-    if iteration >= max_iterations:
+    over_budget = int(state.get("total_tokens") or 0) >= settings.max_token_budget
+    if iteration >= max_iterations or over_budget:
         latency = (time.perf_counter() - start) * 1000
         status = "pass" if det["ok"] else "max_iterations_reached"
         update: dict[str, Any] = {
@@ -282,7 +293,7 @@ def evaluator_node(state: AgentState) -> dict[str, Any]:
                 {
                     "iteration": iteration,
                     "verdict": "stop_max_iter",
-                    "mode": "max_iterations",
+                    "mode": "token_budget" if over_budget else "max_iterations",
                     "issues": det["issues"],
                 }
             ],
@@ -299,7 +310,7 @@ def evaluator_node(state: AgentState) -> dict[str, Any]:
         }
         if det["issues"]:
             note = (
-                "\n\n> *Quality check note (max retries reached):* "
+                "\n\n> *Quality check note (retry limit reached):* "
                 + " ".join(det["issues"])
             )
             update["final_answer"] = (state.get("final_answer") or "") + note
@@ -322,6 +333,7 @@ def evaluator_node(state: AgentState) -> dict[str, Any]:
                     "iteration": iteration,
                     "verdict": verdict,
                     "mode": "deterministic",
+                    "feedback": feedback,
                     "retry_sources": retry_srcs,
                     "issues": det["issues"],
                 }
@@ -383,7 +395,7 @@ def evaluator_node(state: AgentState) -> dict[str, Any]:
                 "web": decision.retry_web_query,
             }
             for s in retry_srcs:
-                if raw_map[s].strip():
+                if raw_map.get(s, "").strip():
                     retry_sub_qs[s] = raw_map[s].strip()
 
     will_loop = verdict in {"retry_agents", "resynthesize"}

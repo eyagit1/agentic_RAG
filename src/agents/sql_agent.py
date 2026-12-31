@@ -1,5 +1,6 @@
 """Specialized SQL Agent: schema-grounded Text-to-SQL with read-only guardrails & self-correction."""
 
+import re
 import time
 from typing import Any
 
@@ -21,6 +22,7 @@ from src.tools.sql_tool import execute_read_only_sql, get_schema_info
 # Exact allowed CHECK-constraint categorical values so the LLM avoids casing/typo mismatches
 ENUM_HINTS = """Allowed categorical values:
 - brands.market_segment: 'Fast Fashion', 'Mid-Market', 'Slow Fashion'
+- materials.material_name: 'Conventional Cotton', 'Hemp', 'Linen', 'Organic Cotton', 'Recycled Cotton', 'Recycled Polyester', 'Recycled Wool', 'Tencel Lyocell', 'Virgin Polyester', 'Virgin Wool'
 - materials.fiber_category: 'Natural', 'Synthetic', 'Regenerated', 'Recycled'
 - materials.microplastic_risk: 'Low', 'Medium', 'High'
 - garments.category: 'T-Shirt', 'Jeans', 'Dress', 'Jacket', 'Sweater', 'Shirt'
@@ -38,7 +40,9 @@ Strict rules:
 2. Join through foreign keys: `garments.brand_id = brands.brand_id` and `garments.material_id = materials.material_id`.
 3. Use SQLite syntax (`ROUND(...)`, `LIKE`, `LIMIT`, `COALESCE`, `AVG`, `COUNT`, `SUM`).
 4. When dividing integers in SQLite (e.g., percentages or ratios), cast with `* 1.0` so integer division does not truncate.
-5. Respect exact capitalization of categorical values listed in the schema hints."""
+5. Respect exact capitalization of categorical values listed in the schema hints.
+6. Compound garment + fiber phrases (e.g., "cotton t-shirt", "wool sweater", "recycled polyester jacket") MUST be split across tables: filter `garments.category` (e.g., `= 'T-Shirt'`) AND join `materials` filtering `LOWER(materials.material_name) LIKE '%cotton%'` (unless a specific variant like 'Organic Cotton' is explicitly requested). Never refuse because a combined phrase is not a single `garments.category` value.
+7. Match GROUP BY and SELECT columns strictly to the requested dimension (e.g., "by market segment" -> `GROUP BY brands.market_segment`, NOT `brands.country`; "CO2 per wear" -> `AVG(garments.co2_footprint_kg * 1.0 / garments.estimated_lifespan_wears)`). Always include the exact grouping column in SELECT."""
 
 SQL_SYNTH_SYSTEM_PROMPT = """You are the SQL Specialist summarizing query results from Atelier Eco's database.
 
@@ -66,6 +70,7 @@ class SQLPlan(BaseModel):
 def run_sql_agent(
     query: str,
     max_retries: int = settings.max_sql_retries,
+    summarize: bool = True,
 ) -> dict[str, Any]:
     """
     Executes the SQL Agent pipeline:
@@ -73,7 +78,8 @@ def run_sql_agent(
     2. Structured Text-to-SQL planning (`SQLPlan`).
     3. 4-layer read-only execution with bounded self-correction on SQLite syntax/schema errors
        (never retries GUARDRAIL_BLOCKED write attempts).
-    4. Grounded numerical summary of the returned rows.
+    4. Grounded numerical summary of the returned rows. With `summarize=False` (graph node),
+       no LLM call is made and the verified table is returned as the answer.
     """
     start = time.perf_counter()
     clean_query = (query or "").strip()
@@ -177,8 +183,8 @@ def run_sql_agent(
             lower_exp = plan.explanation.lower()
             is_unsafe = any(
                 kw in lower_exp
-                for kw in ("read-only", "modify", "delete", "remove", "insert", "update", "drop", "alter", "write")
-            )
+                for kw in ("read-only", "modify", "delete", "remove", "insert", "drop", "alter")
+            ) or bool(re.search(r"\bupdate\b.*\bset\b|^\s*update\b", clean_query, re.IGNORECASE))
             status = "blocked" if is_unsafe else "insufficient"
             latency = (time.perf_counter() - start) * 1000
             return {
@@ -253,14 +259,20 @@ def run_sql_agent(
         "Summarize the findings clearly."
     )
     try:
-        answer, synth_usage = invoke_text(
-            llm,
-            [
-                SystemMessage(content=SQL_SYNTH_SYSTEM_PROMPT),
-                HumanMessage(content=synth_prompt),
-            ],
-        )
-        usages.append(synth_usage)
+        if not summarize:
+            answer = (
+                f"{exec_res['row_count']} matching row(s) from the synthetic benchmark database "
+                f"(`fashion_sustainability.db`):\n\n{exec_res['formatted_table']}"
+            )
+        else:
+            answer, synth_usage = invoke_text(
+                llm,
+                [
+                    SystemMessage(content=SQL_SYNTH_SYSTEM_PROMPT),
+                    HumanMessage(content=synth_prompt),
+                ],
+            )
+            usages.append(synth_usage)
     except Exception as exc:
         # Still return the verified SQL table even if prose summary fails
         answer = (
@@ -289,7 +301,7 @@ def run_sql_agent(
 def sql_agent_node(state: AgentState) -> dict[str, Any]:
     """LangGraph node wrapper for the SQL Agent."""
     query = resolve_agent_query(state, "sql")
-    result = run_sql_agent(query)
+    result = run_sql_agent(query, summarize=False)
     usage = result["usage"]
 
     detail = f"attempts={result['attempts']}, rows={result['row_count']}"

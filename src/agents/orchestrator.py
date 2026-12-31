@@ -20,11 +20,10 @@ Analyze the user's question (and any prior conversation history) and decide whic
 information sources are needed.
 
 Available sources:
-1. "doc" — Internal EU PDF corpus (4 official PDFs):
-   - EU fast fashion laws, Eco-design, Digital Product Passport overview, greenwashing bans
-   - Environmental impact of textiles (2,700 L cotton t-shirt, CO2, microplastics, energy)
-   - EU Strategy for Sustainable and Circular Textiles
-   - Circular economy, textile waste per person (e.g., ~11-12 kg), recycling, EPR concepts
+1. "doc" — Internal EU PDF corpus (4 official PDFs, always searched together as one collection).
+   Topics, which overlap across files: EU fast fashion laws, Eco-design, Digital Product Passport, greenwashing bans,
+   water use (e.g. per cotton t-shirt), CO2, microplastics, energy, the EU Strategy for Sustainable and Circular
+   Textiles, circular economy, textile waste per person, recycling, EPR.
 2. "sql" — Internal read-only SQLite database (`fashion_sustainability.db`, synthetic benchmark data):
    - 3 tables: `brands` (12 fictional brands: Fast Fashion, Mid-Market, Slow Fashion; country, transparency_index, has_takeback_program, epr_ready, annual_production_millions),
      `materials` (10 fibers: water_liters_per_kg, co2_kg_per_kg, biodegradable, microplastic_risk, recyclability_score),
@@ -32,14 +31,21 @@ Available sources:
    - Also route database modification/deletion requests to "sql" so the database's read-only security guardrail handles and refuses them explicitly.
 3. "web" — Live public web search:
    - Recent news, 2025-2026 updates, current deadlines, new delegated acts, or external brand/industry announcements not in the local PDFs or database.
+4. "claim" — Greenwashing Auditor:
+   - Use when the user gives an environmental marketing claim, slogan or product description and asks whether it is
+     acceptable, credible or greenwashing, or asks to rewrite it. It looks up the EU rules and brand facts by itself,
+     so do not add "doc" or "sql" for that. Questions ABOUT greenwashing law with no claim to check go to "doc".
 
 Routing rules:
-- Choose the MINIMUM set of sources actually needed (1, 2, or all 3).
+- Choose the MINIMUM set of sources actually needed (usually 1 or 2).
 - Combine sources when the question explicitly compares or asks for facts across them (e.g., EU PDF benchmark vs. our database -> ["doc", "sql"]).
 - For greetings, thanks, or questions about your capabilities, set `selected_sources=[]` and write a brief, helpful `direct_reply`.
 - For clearly off-topic questions unrelated to sustainable fashion, textiles, environmental impact, or the database (e.g., sports scores, recipes, general trivia), set `selected_sources=[]` and politely explain in `direct_reply` that Atelier Eco only answers questions on sustainable fashion, the EU textile corpus, and the product database.
 - Resolve pronouns ("it", "they", "those brands", "that law") using recent conversation history when writing `effective_query` and each source's sub-query.
-- Populate `doc_query`, `sql_query`, and `web_query` ONLY for selected sources (leave unselected ones as "")."""
+- `doc_query` states only the information needed. Never name, guess or restrict it to a PDF filename, title or
+  document unless the user explicitly named that document.
+- `claim_query` contains the marketing claim word for word, with the brand name if given.
+- Populate `doc_query`, `sql_query`, `web_query` and `claim_query` ONLY for selected sources (leave unselected ones as "")."""
 
 
 class RoutingPlan(BaseModel):
@@ -49,7 +55,7 @@ class RoutingPlan(BaseModel):
         description="Standalone rewritten version of the user's question (resolving follow-up pronouns)."
     )
     selected_sources: list[SourceName] = Field(
-        description="Minimal list of sources to invoke in parallel: any subset of ['doc', 'sql', 'web'], or [] for direct reply."
+        description="Minimal list of sources to invoke in parallel: any subset of ['doc', 'sql', 'web', 'claim'], or [] for direct reply."
     )
     doc_query: str = Field(
         default="",
@@ -62,6 +68,10 @@ class RoutingPlan(BaseModel):
     web_query: str = Field(
         default="",
         description="Focused sub-query for the Web Agent if 'web' is selected, else ''.",
+    )
+    claim_query: str = Field(
+        default="",
+        description="The marketing claim to audit, word for word, if 'claim' is selected, else ''.",
     )
     routing_reason: str = Field(
         description="Concise one-sentence explanation of why these sources were chosen."
@@ -109,6 +119,8 @@ def _heuristic_fallback_route(question: str) -> dict[str, Any]:
     if any(h in q for h in web_hints):
         sources.append("web")
 
+    if any(h in q for h in ("greenwashing?", "this claim", "marketing claim", "slogan")):
+        sources = ["claim"]
     if not sources:
         sources = ["doc"]
 
@@ -122,8 +134,8 @@ def _heuristic_fallback_route(question: str) -> dict[str, Any]:
 
 
 def _normalize_sources(raw_sources: list[str]) -> list[SourceName]:
-    """Deduplicates while preserving canonical order: doc -> sql -> web."""
-    allowed = ("doc", "sql", "web")
+    """Deduplicates while preserving canonical order: doc -> sql -> web -> claim."""
+    allowed = ("doc", "sql", "web", "claim")
     picked = {s for s in raw_sources if s in allowed}
     return [s for s in allowed if s in picked]  # type: ignore[return-value]
 
@@ -182,6 +194,7 @@ def plan_route(
         "doc": parsed.doc_query,
         "sql": parsed.sql_query,
         "web": parsed.web_query,
+        "claim": parsed.claim_query,
     }
     for src in selected:
         sub_q = (raw_sub.get(src) or "").strip()
@@ -210,6 +223,13 @@ def orchestrator_node(state: AgentState) -> dict[str, Any]:
     question = state.get("question", "")
     messages = state.get("messages") or []
     plan, usage, err, latency_ms = plan_route(question, messages=messages)
+
+    allowed = state.get("allowed_sources")
+    if allowed is not None and plan["selected_sources"]:
+        # Ablation runs: an in-scope question is answered with whatever sources are permitted
+        kept = [s for s in plan["selected_sources"] if s in allowed] or list(allowed)
+        plan["selected_sources"] = kept
+        plan["sub_queries"] = {s: plan["sub_queries"].get(s) or plan["effective_query"] for s in kept}
 
     selected = plan["selected_sources"]
     status = "fallback" if err else ("direct" if not selected else "ok")

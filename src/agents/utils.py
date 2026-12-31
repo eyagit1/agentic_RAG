@@ -1,6 +1,8 @@
-"""Shared LLM invocation, HTTP 429 retry/backoff, token-accounting & trace helpers."""
+"""Shared LLM invocation, HTTP 429 retry/backoff, hard timeout, token-accounting & trace helpers."""
 
+import queue
 import re
+import threading
 import time
 from typing import Any, Callable, TypeVar
 
@@ -11,6 +13,7 @@ T = TypeVar("T", bound=BaseModel)
 
 MAX_RATE_LIMIT_RETRIES = 2
 MAX_RETRY_WAIT_SECONDS = 25.0
+DEFAULT_CALL_TIMEOUT_SECONDS = 45.0
 
 
 def empty_usage() -> dict[str, int]:
@@ -63,6 +66,17 @@ def is_rate_limit_error(exc: Exception) -> bool:
     )
 
 
+def is_daily_quota_error(exc: Exception) -> bool:
+    """Detects daily quota caps (TPD / RPD) where short retries will only waste time."""
+    text = str(exc).lower()
+    return (
+        "tokens per day" in text
+        or "(tpd)" in text
+        or "requests per day" in text
+        or "(rpd)" in text
+    )
+
+
 def parse_retry_after_seconds(err_text: str, attempt: int) -> float:
     """Parses Groq's 'try again in Xs/ms/m' guidance, falling back to capped exponential backoff."""
     m = re.search(
@@ -76,29 +90,61 @@ def parse_retry_after_seconds(err_text: str, attempt: int) -> float:
         if unit == "ms":
             return min(val / 1000.0 + 0.3, MAX_RETRY_WAIT_SECONDS)
         if unit == "m":
-            return min(val * 60.0 + 0.5, 65.0)
+            return min(val * 60.0 + 0.5, MAX_RETRY_WAIT_SECONDS)
         return min(val + 0.5, MAX_RETRY_WAIT_SECONDS)
-    return min(2.5 * (2**attempt), 20.0)
+    return min(2.5 * (2**attempt), 15.0)
+
+
+def _run_with_timeout(fn: Callable[[], Any], timeout_s: float) -> Any:
+    """Runs a blocking call inside a daemon thread so a hung socket never blocks forever."""
+    result_q: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
+
+    def _target() -> None:
+        try:
+            result_q.put((True, fn()))
+        except Exception as exc:
+            result_q.put((False, exc))
+
+    t = threading.Thread(target=_target, daemon=True)
+    t.start()
+    try:
+        ok, payload = result_q.get(timeout=timeout_s)
+    except queue.Empty:
+        raise TimeoutError(f"LLM call timed out after {timeout_s:.0f}s.")
+    if ok:
+        return payload
+    raise payload
 
 
 def _call_with_rate_limit_retry(
-    fn: Callable[[], T],
+    fn: Callable[[], Any],
     max_retries: int = MAX_RATE_LIMIT_RETRIES,
-) -> T:
-    """Retries transient Groq HTTP 429 errors politely using Retry-After hints."""
+    timeout_s: float = DEFAULT_CALL_TIMEOUT_SECONDS,
+) -> Any:
+    """Retries transient Groq HTTP 429 errors with visible logs and a hard per-call timeout."""
     for attempt in range(max_retries + 1):
         try:
-            return fn()
+            return _run_with_timeout(fn, timeout_s=timeout_s)
         except Exception as exc:
+            if is_daily_quota_error(exc):
+                print(
+                    f"    [LLM QUOTA] Daily Groq limit reached (skipping retry): {str(exc)[:320]}",
+                    flush=True,
+                )
+                raise
             if attempt >= max_retries or not is_rate_limit_error(exc):
                 raise
             wait_s = parse_retry_after_seconds(str(exc), attempt)
+            print(
+                f"    [LLM 429] Waiting {wait_s:.1f}s before retry {attempt + 1}/{max_retries}...",
+                flush=True,
+            )
             time.sleep(wait_s)
     raise RuntimeError("Unreachable retry loop exit.")
 
 
 def invoke_text(llm: Any, messages: list[BaseMessage]) -> tuple[str, dict[str, int]]:
-    """Invokes a chat LLM with HTTP 429 backoff and returns (stripped_text, usage_dict)."""
+    """Invokes a chat LLM with HTTP 429 backoff, visible logs, and timeout."""
     msg = _call_with_rate_limit_retry(lambda: llm.invoke(messages))
     content = msg.content if isinstance(msg.content, str) else str(msg.content)
     return content.strip(), extract_usage(msg)
@@ -111,8 +157,8 @@ def invoke_structured(
     method: str = "json_schema",
 ) -> tuple[T | None, dict[str, int], str | None]:
     """
-    Invokes Groq structured output with HTTP 429 backoff and `include_raw=True` so token usage
-    is captured even when parsing fails. Returns (parsed_model_or_none, usage_dict, error_or_none).
+    Invokes Groq structured output with HTTP 429 backoff, visible logs, timeout, and `include_raw=True`.
+    Returns (parsed_model_or_none, usage_dict, error_or_none).
     """
     structured = llm.with_structured_output(
         schema,

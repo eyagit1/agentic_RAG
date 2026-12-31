@@ -195,52 +195,41 @@ def _search_ddgs(
 
     warnings: list[str] = []
     timelimit = _DDGS_TIMELIMIT_MAP.get(time_range) if time_range else None
+    # Free backends fail often and independently, so each search has a bounded list of alternatives
+    text, news = [("text", "auto"), ("text", "yahoo")], [("news", "auto")]
+    attempts = news + text if topic == "news" else text + news
+    last_error: Exception | None = None
 
-    try:
-        with DDGS(timeout=timeout) as client:
-            if topic == "news":
-                raw = client.news(
-                    query,
-                    timelimit=timelimit,
-                    max_results=max_results,
-                ) or []
-                mapped = [
-                    {
-                        "title": r.get("title"),
-                        "url": r.get("url"),
-                        "snippet": r.get("body"),
-                        "published_date": r.get("date"),
-                        "score": None,
-                    }
-                    for r in raw
-                ]
-                # Some niche EU regulatory news queries return 0 news hits; retry general text once
-                if mapped:
-                    return mapped, warnings
-                warnings.append("DDGS news returned 0 results; retried with DDGS text search.")
-
-            raw_text = client.text(
-                query,
-                timelimit=timelimit,
-                max_results=max_results,
-            ) or []
-            mapped_text = [
+    with DDGS(timeout=timeout) as client:
+        for kind, backend in attempts:
+            try:
+                raw = getattr(client, kind)(query, timelimit=timelimit, max_results=max_results, backend=backend) or []
+            except DDGSException as exc:  # also raised when a backend simply finds nothing
+                last_error = exc
+                raw = []
+            mapped = [
                 {
                     "title": r.get("title"),
-                    "url": r.get("href"),
+                    "url": r.get("url") or r.get("href"),
                     "snippet": r.get("body"),
-                    "published_date": None,
+                    "published_date": r.get("date"),
                     "score": None,
                 }
-                for r in raw_text
+                for r in raw
             ]
-            return mapped_text, warnings
-    except RatelimitException as exc:
-        raise RuntimeError(f"DDGS rate limit reached: {exc}") from exc
-    except TimeoutException as exc:
-        raise RuntimeError(f"DDGS search timed out after {timeout}s: {exc}") from exc
-    except DDGSException as exc:
-        raise RuntimeError(f"DDGS search error: {exc}") from exc
+            # Some backends return relative redirect links, which cannot be cited
+            mapped = [m for m in mapped if _validate_http_url(m["url"])]
+            if mapped:
+                return mapped, warnings
+            warnings.append(f"DDGS {kind} search ({backend}) returned 0 usable results.")
+
+    if isinstance(last_error, RatelimitException):
+        raise RuntimeError(f"DDGS rate limit reached: {last_error}") from last_error
+    if isinstance(last_error, TimeoutException):
+        raise RuntimeError(f"DDGS search timed out after {timeout}s: {last_error}") from last_error
+    if last_error:
+        raise RuntimeError(f"DDGS search error: {last_error}") from last_error
+    return [], warnings
 
 
 def format_web_results_for_agent(

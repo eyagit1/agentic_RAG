@@ -20,20 +20,35 @@ Combine ONLY the verified findings from the specialized agents into ONE clear, a
 Strict grounding rules:
 1. Rely EXCLUSIVELY on the agent outputs labeled `[status=ok]` below. Never use your own training memory to fill in missing facts, laws, numbers, dates, filenames, page numbers, or URLs.
 2. Preserve inline PDF citations verbatim: (Source: <filename>, Page <page>).
-3. Whenever SQL results are included, present key numbers accurately (use a compact Markdown table when comparing items) and explicitly state they come from the local synthetic/illustrative benchmark database (`fashion_sustainability.db`).
+3. Whenever SQL results are included, present key numbers accurately (use a compact Markdown table when comparing items) and explicitly state they come from the local synthetic/illustrative benchmark database (`fashion_sustainability.db`). Always keep the word "synthetic", including when rewriting.
 4. Whenever Web results are included, preserve inline links `[domain](url)` and distinguish official institutional sources (`official_institution`) from general web commentary (`general_web`).
-5. Explicitly reconcile comparisons across sources (e.g., EU PDF benchmark vs. database figures vs. latest web updates), highlighting any discrepancies or limits.
+5. Explicitly reconcile comparisons across sources (e.g., EU PDF benchmark vs. database figures vs. latest web updates), highlighting any discrepancies or limits. State a gap between figures without guessing its cause (scope, lifecycle, irrigation, method) unless an agent output explicitly gives that cause.
 6. CRITICAL: If any agent has `[status=error]`, `[status=insufficient]`, or `[status=blocked]`, report in ONE sentence that this source was unavailable/insufficient/blocked and STOP covering that source's topic. Do NOT provide background summaries or definitions from outside knowledge for a failed source.
-7. If Evaluator feedback is provided, fix every listed defect directly."""
+7. If the Greenwashing Auditor gave a verdict, keep its risk level, its reasons and its safer wording unchanged.
+8. If Evaluator feedback is provided, fix every listed defect directly."""
+
+
+SYNTHETIC_NOTE = (
+    "\n\n*Note: Brand and garment data come from the local synthetic/illustrative "
+    "benchmark database (`fashion_sustainability.db`).*"
+)
+
+
+def _ensure_synthetic_note(answer: str, sql_result: dict[str, Any] | None) -> str:
+    """Guarantees the disclosure in code, because a rewrite can drop it."""
+    if (sql_result or {}).get("status") == "ok" and "synthetic" not in answer.lower():
+        return answer + SYNTHETIC_NOTE
+    return answer
 
 
 def collect_unified_citations(state: AgentState) -> list[dict[str, Any]]:
     """Aggregates deduplicated citations across Document, SQL, and Web results."""
     citations: list[dict[str, Any]] = []
 
-    doc_res = state.get("doc_result")
-    if doc_res and doc_res.get("status") == "ok":
-        seen_pdf: set[tuple[str, int]] = set()
+    seen_pdf: set[tuple[str, int]] = set()
+    for doc_res in (state.get("doc_result"), state.get("claim_result")):
+        if not doc_res or doc_res.get("status") != "ok":
+            continue
         for c in doc_res.get("citations") or []:
             key = (str(c.get("source", "")), int(c.get("page", 0)))
             if key not in seen_pdf:
@@ -111,7 +126,10 @@ def _format_agent_section(label: str, result: dict[str, Any]) -> str:
             "Verified PDF Citations: " + ", ".join(c["label"] for c in result["citations"])
         )
 
-    parts.append(f"Agent Output:\n{result.get('answer', '(No output)')}")
+    answer = result.get("answer", "(No output)")
+    table = result.get("formatted_table")
+    if not (label == "SQL AGENT" and table and table in answer):
+        parts.append(f"Agent Output:\n{answer}")
     return "\n\n".join(parts)
 
 
@@ -149,6 +167,7 @@ def synthesizer_node(state: AgentState) -> dict[str, Any]:
         ("doc", "DOCUMENT AGENT", state.get("doc_result")),
         ("sql", "SQL AGENT", state.get("sql_result")),
         ("web", "WEB AGENT", state.get("web_result")),
+        ("claim", "GREENWASHING AUDITOR", state.get("claim_result")),
     ]
     active = [(key, label, res) for key, label, res in source_map if key in selected and res is not None]
     ok_results = [(key, label, res) for key, label, res in active if res.get("status") == "ok"]
@@ -159,11 +178,7 @@ def synthesizer_node(state: AgentState) -> dict[str, Any]:
     if len(ok_results) == 1 and not non_ok and not eval_feedback:
         key, _, res = ok_results[0]
         answer = (res.get("answer") or "").strip()
-        if key == "sql" and "fashion_sustainability.db" not in answer.lower() and "synthetic" not in answer.lower():
-            answer += (
-                "\n\n*Note: Brand and garment data come from the local synthetic/illustrative "
-                "benchmark database (`fashion_sustainability.db`).*"
-            )
+        answer = _ensure_synthetic_note(answer, state.get("sql_result"))
         latency = (time.perf_counter() - start) * 1000
         return {
             "final_answer": answer,
@@ -233,6 +248,7 @@ def synthesizer_node(state: AgentState) -> dict[str, Any]:
                 HumanMessage(content=user_prompt),
             ],
         )
+        answer = _ensure_synthetic_note(answer, state.get("sql_result"))
         status = "ok"
         errors: list[str] = []
         detail = f"mode=multi_llm, ok={[k for k, _, _ in ok_results]}, non_ok={[k for k, _, _ in non_ok]}"

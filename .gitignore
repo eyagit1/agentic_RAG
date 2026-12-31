@@ -11,6 +11,10 @@ __pycache__/
 # Local vector database (rebuilt automatically from data/)
 chroma_db/
 
+# Secrets used by Streamlit, and result backups (may contain account identifiers)
+.streamlit/secrets.toml
+reports/**/*.bak.json
+
 # Logs & OS files
 logs/
 *.log

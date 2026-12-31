@@ -1,4 +1,4 @@
-"""Full LangGraph workflow: Orchestrator -> Parallel Agents -> Synthesizer <-> Evaluator."""
+"""Full LangGraph workflow: Input guard -> Orchestrator -> Parallel Agents -> Synthesizer <-> Evaluator."""
 
 import time
 from typing import Any
@@ -7,20 +7,46 @@ from langchain_core.messages import AnyMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 
+from src.agents.claim_agent import claim_agent_node
 from src.agents.doc_agent import doc_agent_node
 from src.agents.evaluator import evaluator_node
 from src.agents.orchestrator import orchestrator_node
 from src.agents.sql_agent import sql_agent_node
 from src.agents.synthesizer import synthesizer_node
+from src.agents.utils import empty_usage, make_trace_event
 from src.agents.web_agent import web_agent_node
 from src.config import settings
-from src.state import AgentState, create_initial_state
+from src.guardrails.input_guard import check_input
+from src.state import AgentState, SourceName, create_initial_state
 
 _SOURCE_TO_NODE = {
     "doc": "doc_agent",
     "sql": "sql_agent",
     "web": "web_agent",
+    "claim": "claim_agent",
 }
+_AGENT_NODES = list(_SOURCE_TO_NODE.values())
+
+
+def input_guard_node(state: AgentState) -> dict[str, Any]:
+    """Runs the input guardrail; a blocked question goes straight to the reply with 0 LLM calls."""
+    check = check_input(state.get("question", ""))
+    update: dict[str, Any] = {
+        "input_blocked": not check.allowed,
+        "agent_calls": ["input_guard"],
+        "trace": [make_trace_event("input_guard", "ok" if check.allowed else "blocked", 0.0, empty_usage(), check.code)],
+    }
+    if not check.allowed:
+        update |= {
+            "selected_sources": [],
+            "final_answer": check.message,
+            "routing_reason": f"Blocked by the input guardrail ({check.code}).",
+        }
+    return update
+
+
+def route_after_guard(state: AgentState) -> str:
+    return "synthesizer" if state.get("input_blocked") else "orchestrator"
 
 
 def route_to_agents(state: AgentState) -> list[Send] | str:
@@ -91,23 +117,27 @@ def build_graph(checkpointer: Any = None):
     """Builds and compiles the multi-agent LangGraph workflow with bounded self-correction."""
     builder = StateGraph(AgentState)
 
+    builder.add_node("input_guard", input_guard_node)
     builder.add_node("orchestrator", orchestrator_node)
     builder.add_node("doc_agent", doc_agent_node)
     builder.add_node("sql_agent", sql_agent_node)
     builder.add_node("web_agent", web_agent_node)
+    builder.add_node("claim_agent", claim_agent_node)
     builder.add_node("synthesizer", synthesizer_node)
     builder.add_node("evaluator", evaluator_node)
     builder.add_node("prepare_retry", prepare_retry_node)
 
-    builder.add_edge(START, "orchestrator")
+    builder.add_edge(START, "input_guard")
+    builder.add_conditional_edges("input_guard", route_after_guard, ["orchestrator", "synthesizer"])
     builder.add_conditional_edges(
         "orchestrator",
         route_to_agents,
-        ["doc_agent", "sql_agent", "web_agent", "synthesizer"],
+        [*_AGENT_NODES, "synthesizer"],
     )
     builder.add_edge("doc_agent", "synthesizer")
     builder.add_edge("sql_agent", "synthesizer")
     builder.add_edge("web_agent", "synthesizer")
+    builder.add_edge("claim_agent", "synthesizer")
     builder.add_edge("synthesizer", "evaluator")
     builder.add_conditional_edges(
         "evaluator",
@@ -117,7 +147,7 @@ def build_graph(checkpointer: Any = None):
     builder.add_conditional_edges(
         "prepare_retry",
         route_retry_agents,
-        ["doc_agent", "sql_agent", "web_agent", "synthesizer"],
+        [*_AGENT_NODES, "synthesizer"],
     )
 
     return builder.compile(checkpointer=checkpointer)
@@ -145,13 +175,15 @@ def run_agentic_rag(
     history_messages: list[AnyMessage] | None = None,
     graph: Any = None,
     config: dict[str, Any] | None = None,
+    allowed_sources: list[SourceName] | None = None,
 ) -> dict[str, Any]:
-    """Executes one end-to-end multi-agent query and attaches total wall-clock latency."""
+    """Runs one multi-agent query and adds wall-clock latency. `allowed_sources` limits routing (ablations)."""
     compiled = graph or get_graph()
     initial_state = create_initial_state(
         question=question,
         max_iterations=settings.max_iterations if max_iterations is None else max_iterations,
         history_messages=history_messages,
+        allowed_sources=allowed_sources,
     )
 
     t0 = time.perf_counter()
