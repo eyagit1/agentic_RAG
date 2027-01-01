@@ -1,6 +1,6 @@
 """MCP server exposing the project's tools over stdio. Run with: python -m src.mcp_server
 
-No LLM and no Groq key are needed: the MCP client (Claude Desktop, an IDE...) brings its own model.
+No LLM and no Groq key are needed: the MCP client (an IDE or desktop assistant) brings its own model.
 """
 
 from typing import Literal

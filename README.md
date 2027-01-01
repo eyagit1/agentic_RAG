@@ -39,6 +39,8 @@ flowchart TD
 Windows PowerShell:
 
 ```powershell
+git clone https://github.com/eyagit1/agentic_RAG.git
+cd agentic_RAG
 python -m venv venv
 .\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
@@ -63,7 +65,7 @@ The database is included (`python db/seed_db.py` rebuilds it). The PDF index is 
 streamlit run app.py
 ```
 
-Choose Agentic or Classic in the sidebar. Each answer shows its citations, any SQL result and an agent trace (routing, sub-queries, tokens, latency, retries, evaluator notes). Agentic mode passes the last three turns to the orchestrator so follow-ups resolve; Classic mode answers each question on its own.
+Choose multi-agent, single agent or Classic RAG in the sidebar. Each answer shows its citations, any SQL result and an agent trace (routing, sub-queries, tokens, latency, retries, evaluator notes). Agentic mode passes the last three turns to the orchestrator so follow-ups resolve; Classic mode answers each question on its own.
 
 Questions to try:
 
@@ -73,11 +75,9 @@ Questions to try:
 4. Delete all Fast Fashion brands from the database. (Refused.)
 5. Is this greenwashing? "VeloceStyle t-shirts are 100% eco-friendly."
 
-The sidebar switches between multi-agent, single agent and classic RAG.
-
 ## MCP server
 
-The server needs no Groq key. Add it to an MCP client such as Claude Desktop, with your own path:
+The server needs no Groq key. Add it to any MCP client, with your own path:
 
 ```json
 {

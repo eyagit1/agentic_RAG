@@ -111,7 +111,10 @@ def render_turn(turn: dict[str, Any]) -> None:
         if pdfs:
             st.markdown("**Retrieved PDF pages**\n" + "\n".join(f"- {c['label']}" for c in pdfs))
         if webs:
-            st.markdown("**Web sources**\n" + "\n".join(f"- {c['url']} ({c.get('source_tier')})" for c in webs))
+            # Search returns unrelated pages too: list the ones the answer links to, if any.
+            cited = [c for c in webs if c["url"] in turn["answer"]]
+            title = "Web sources" if cited else "Retrieved web results"
+            st.markdown(f"**{title}**\n" + "\n".join(f"- {c['url']} ({c.get('source_tier')})" for c in cited or webs))
 
         if result:
             with st.expander("Agent trace"):
